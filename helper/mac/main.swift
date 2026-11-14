@@ -17,7 +17,7 @@ import Foundation
 
 import AppKit
 
-let helperVersion = "0.4.2"
+let helperVersion = "0.4.3"
 let home = FileManager.default.homeDirectoryForCurrentUser
 let kimiHome = home.appendingPathComponent(".kimi-code")
 let configURL = ProcessInfo.processInfo.environment["CODEMI_HELPER_CONFIG"].map { URL(fileURLWithPath: $0) }
@@ -69,6 +69,10 @@ struct HelperState: Codable {
     var updated: KimiApp.Updated?
     /// The downloaded update an alert already went out for.
     var alertedVersion: String?
+    /// Remote Control was on when the helper last looked (0.4.3). Kept here, not just in memory,
+    /// so it's still known after the computer restarts or the helper is updated: before, the
+    /// helper started out thinking it had been off and didn't turn it back on.
+    var wasOn: Bool?
 
     static func load() -> HelperState {
         (try? JSONDecoder().decode(HelperState.self, from: Data(contentsOf: stateURL))) ?? HelperState()
@@ -236,12 +240,20 @@ enum KimiApp {
 /// by itself), turns Remote Control back on after Kimi Code restarts with it off (if the switch is
 /// on), and says when a new update is downloaded so the phone can be told.
 enum Watcher {
-    static var wasOn = false
+    static var wasOn: Bool = HelperState.load().wasOn ?? false {
+        didSet {
+            guard wasOn != oldValue else { return }
+            var state = HelperState.load()
+            state.wasOn = wasOn
+            state.save()
+        }
+    }
     static var lastPid: pid_t?
     static var downSince: Date?
     static var waitingSince: Date?
-    /// Called when Kimi Code has a new downloaded update to tell the phone about.
-    static var onUpdateReady: ((String) -> Void)?
+    /// Called when Kimi Code has a new downloaded update to tell the phone about. Returns whether
+    /// the alert went out (it can't while the relay connection is down; then it's tried again).
+    static var onUpdateReady: ((String) -> Bool)?
 
     static func tick() async {
         await KimiApp.checkFeed()
@@ -255,11 +267,13 @@ enum Watcher {
             state.seenVersion = version
             state.save()
         }
-        if let ready = KimiApp.downloaded(), KimiApp.newer(ready, than: version), state.alertedVersion != ready {
+        if let ready = KimiApp.downloaded(), KimiApp.newer(ready, than: version), state.alertedVersion != ready,
+           onUpdateReady?(ready) == true {
+            // Only once the alert has actually gone to the relay: if the connection is down right
+            // now, the next look (10 seconds later) tries again instead of losing the alert.
             state.alertedVersion = ready
             state.save()
             log("Kimi Code \(ready) is downloaded and ready to install")
-            onUpdateReady?(ready)
         }
         guard KimiApp.installing == nil else { return }
         let pid = KimiApp.running()?.processIdentifier
@@ -556,9 +570,11 @@ final class RelayClient: NSObject, URLSessionWebSocketDelegate, @unchecked Senda
     }
 
     /// Asks the relay to send the phones paired here an alert (relay 2026-11 and later).
-    func alert(_ kind: String, version: String) {
-        guard let task = socket, task.state == .running else { return }
+    @discardableResult
+    func alert(_ kind: String, version: String) -> Bool {
+        guard let task = socket, task.state == .running else { return false }
         send(["type": "event", "kind": kind, "version": version, "computerName": Host.current().localizedName ?? "your Mac"], on: task)
+        return true
     }
 
     func encode(_ status: KimiStatus) -> Any {
@@ -630,6 +646,6 @@ for client in clients {
     client.connect()
     client.startTimers()
 }
-Watcher.onUpdateReady = { version in for client in clients { client.alert("kimiUpdate", version: version) } }
+Watcher.onUpdateReady = { version in clients.map { $0.alert("kimiUpdate", version: version) }.contains(true) }
 Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in Task { await Watcher.tick() } }
 RunLoop.main.run()

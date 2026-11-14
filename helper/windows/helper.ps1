@@ -15,7 +15,7 @@
 # "secret" alone is the 0.2 format, still read.
 
 $ErrorActionPreference = 'Stop'
-$HelperVersion = '0.4.2'
+$HelperVersion = '0.4.3'
 $HelperDir = if ($env:CODEMI_HELPER_DIR) { $env:CODEMI_HELPER_DIR } else { Join-Path $env:LOCALAPPDATA 'CodeMi Helper' }
 $ConfigPath = Join-Path $HelperDir 'config.json'
 $LogPath = Join-Path $HelperDir 'helper.log'
@@ -152,9 +152,11 @@ $script:Latest = $null
 $script:LatestChecked = [DateTime]::MinValue
 
 # What the helper remembers between runs: the auto-reconnect switch, the version seen last, the
-# last version change, and the update an alert already went out for.
+# last version change, the update an alert already went out for, and whether Remote Control was on
+# when the helper last looked (0.4.3: so it's still known after the computer restarts or the helper
+# is updated; before, the helper started out thinking it had been off and didn't turn it back on).
 function Get-HelperState {
-    $state = [ordered]@{ autoReconnect = $true; seenVersion = $null; updated = $null; alertedVersion = $null }
+    $state = [ordered]@{ autoReconnect = $true; seenVersion = $null; updated = $null; alertedVersion = $null; wasOn = $false }
     try {
         $saved = Get-Content -Raw -Path $StatePath | ConvertFrom-Json
         foreach ($key in @($state.Keys)) { if ($null -ne $saved.$key) { $state[$key] = $saved.$key } }
@@ -309,8 +311,15 @@ function Install-KimiUpdate {
 # Between requests: notices a version change Kimi Code made itself, says when a new update is
 # downloaded (returns its version, once), and turns Remote Control back on when Kimi Code comes
 # back after a restart or update with it off (if the switch is on and it was on before).
-$script:WasOn = $false
+$script:WasOn = [bool](Get-HelperState).wasOn
 $script:LastPid = $null
+function Set-WasOn([bool]$On) {
+    if ($script:WasOn -eq $On) { return }
+    $script:WasOn = $On
+    $saved = Get-HelperState
+    $saved.wasOn = $On
+    Save-HelperState $saved
+}
 $script:WasDown = $false
 $script:WaitingSince = $null
 
@@ -329,9 +338,8 @@ function Watch-Kimi {
     }
     $download = Get-KimiDownload
     if ($download -and (Test-Newer $download.version $version) -and $state.alertedVersion -ne $download.version) {
-        $state.alertedVersion = $download.version
-        Save-HelperState $state
-        Write-Log "Kimi Code $($download.version) is downloaded and ready to install"
+        # Marked as sent by the caller, once the alert has actually gone to the relay: if the
+        # connection is down right now, the next look tries again instead of losing the alert.
         $alert = $download.version
     }
     if ($script:Installing) { return $alert }
@@ -350,8 +358,8 @@ function Watch-Kimi {
         $script:WasDown = $false
     }
     $status = Get-KimiStatus
-    if ($status.state -eq 'on') { $script:WasOn = $true; $script:WaitingSince = $null; return $alert }
-    if (-not $script:WaitingSince) { if ($status.enabled -eq $false) { $script:WasOn = $false }; return $alert }
+    if ($status.state -eq 'on') { Set-WasOn $true; $script:WaitingSince = $null; return $alert }
+    if (-not $script:WaitingSince) { if ($status.enabled -eq $false) { Set-WasOn $false }; return $alert }
     if (-not $script:WasOn -or -not $state.autoReconnect) { $script:WaitingSince = $null; return $alert }
     if (((Get-Date) - $script:WaitingSince).TotalSeconds -ge 20) {
         $script:WaitingSince = $null
@@ -576,8 +584,15 @@ while ($true) {
             $ready = $null
             try { $ready = Watch-Kimi } catch { Write-Log "Watch failed: $($_.Exception.Message)" }
             if ($ready) {
+                $sent = $false
                 foreach ($conn in $connections) {
-                    if ($conn.Socket) { try { Send-Message $conn.Socket @{ type = 'event'; kind = 'kimiUpdate'; version = $ready; computerName = $env:COMPUTERNAME } } catch {} }
+                    if ($conn.Socket) { try { Send-Message $conn.Socket @{ type = 'event'; kind = 'kimiUpdate'; version = $ready; computerName = $env:COMPUTERNAME }; $sent = $true } catch {} }
+                }
+                if ($sent) {
+                    $saved = Get-HelperState
+                    $saved.alertedVersion = $ready
+                    Save-HelperState $saved
+                    Write-Log "Kimi Code $ready is downloaded and ready to install"
                 }
             }
             $status = Get-KimiStatus

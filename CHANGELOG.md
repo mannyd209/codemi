@@ -1,6 +1,11 @@
 # Changelog
 
-## 1.2, in App Review
+## Next (CodeMi 1.2.1 with CodeMi Helper 0.4.3), not released yet
+
+- **Back on after the computer restarts:** the helper now remembers that Remote Control was on, so it turns it back on after the computer (or the helper) restarts. Before, it only did that when Kimi Code itself restarted.
+- **Update alerts aren't lost:** if the helper is briefly offline when Kimi Code finishes downloading an update, the alert goes out as soon as it's back.
+
+## 1.2, released November 6, 2026
 
 - **Kimi Code updates:** each computer shows its Kimi Code version. When an update is ready, tap Install Now and CodeMi restarts Kimi Code, installs it and turns Remote Control back on. Read What's New first, or choose Later.
 - **Update notifications:** CodeMi can tell you when a Kimi Code update is ready, with Install Now right in the notification.
