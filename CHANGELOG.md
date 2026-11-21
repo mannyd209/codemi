@@ -1,9 +1,11 @@
 # Changelog
 
-## Next (CodeMi 1.2.1 with CodeMi Helper 0.4.3), not released yet
+## CodeMi Helper 0.5.0, released November 21, 2026
 
-- **Back on after the computer restarts:** the helper now remembers that Remote Control was on, so it turns it back on after the computer (or the helper) restarts. Before, it only did that when Kimi Code itself restarted.
+- **Keeps itself up to date:** from 0.5.0 on, new helper versions install on their own (shortly after a release), only when they're signed with the MannyD Labs update key and match the signed checksum. Helpers 0.4.x need one last update from the CodeMi app; the next CodeMi update offers it on the computer's card.
+- **Back on after the computer restarts:** the helper remembers that Remote Control was on, so it turns it back on after the computer (or the helper) restarts. Before, it only did that when Kimi Code itself restarted.
 - **Update alerts aren't lost:** if the helper is briefly offline when Kimi Code finishes downloading an update, the alert goes out as soon as it's back.
+- **Windows:** no longer pings the relay nonstop (helpers 0.4.0–0.4.3 sent the next ping as soon as a reply arrived), and closes its connection cleanly before reconnecting.
 
 ## 1.2, released November 6, 2026
 

@@ -15,3 +15,6 @@ rm -f "$OUT/codemi-helper.zip"
 ditto -c -k build/codemi-helper "$OUT/codemi-helper.zip"
 shasum -a 256 "$OUT/codemi-helper.zip" | cut -d' ' -f1 > "$OUT/codemi-helper.sha256"
 echo "Packaged: $OUT/codemi-helper.zip ($(cut -c1-12 "$OUT/codemi-helper.sha256")…)"
+# Signed update manifest: helpers 0.5.0+ install this build on their own (see Updater in main.swift).
+VERSION=$(sed -n 's/^let helperVersion = "\(.*\)"/\1/p' main.swift)
+swift ../release/sign-update.swift "$OUT" "$VERSION" codemi-helper.zip

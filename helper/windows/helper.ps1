@@ -15,7 +15,7 @@
 # "secret" alone is the 0.2 format, still read.
 
 $ErrorActionPreference = 'Stop'
-$HelperVersion = '0.4.3'
+$HelperVersion = '0.5.0'
 $HelperDir = if ($env:CODEMI_HELPER_DIR) { $env:CODEMI_HELPER_DIR } else { Join-Path $env:LOCALAPPDATA 'CodeMi Helper' }
 $ConfigPath = Join-Path $HelperDir 'config.json'
 $LogPath = Join-Path $HelperDir 'helper.log'
@@ -414,6 +414,8 @@ function Receive-Start($Socket, $Buffer) {
 function Handle-Message($Conn, [string]$Text) {
     $Socket = $Conn.Socket
     try { $message = $Text | ConvertFrom-Json } catch { return }
+    # The relay says a newer helper is out (0.5.0+): check now (at most every 10 minutes).
+    if ($message.type -eq 'update' -and -not $message.id) { $script:UpdateRequested = $true; return }
     if (-not $message.id) { return }
     switch ($message.type) {
         'status' {
@@ -501,7 +503,7 @@ function Open-Connection($Conn, [string]$Relay) {
     # Protocol-level keep-alive frames: free on the relay, and they keep NAT routers from
     # dropping the idle connection.
     $socket.Options.KeepAliveInterval = [TimeSpan]::FromSeconds(20)
-    $uri = [Uri](($Relay -replace '^https://', 'wss://') + '/v1/helper')
+    $uri = [Uri]((($Relay -replace '^https://', 'wss://') -replace '^http://', 'ws://') + '/v1/helper')
     $socket.ConnectAsync($uri, [Threading.CancellationToken]::None).Wait()
     Write-Log 'Connected to relay'
     $Conn.Socket = $socket
@@ -516,6 +518,9 @@ function Open-Connection($Conn, [string]$Relay) {
 }
 
 function Close-Connection($Conn, [string]$Reason) {
+    # Say goodbye first when the connection still works, so the relay drops it right away
+    # instead of keeping a dead connection until it times out.
+    try { if ($Conn.Socket.State -eq [Net.WebSockets.WebSocketState]::Open) { $Conn.Socket.CloseOutputAsync([Net.WebSockets.WebSocketCloseStatus]::NormalClosure, 'reconnecting', [Threading.CancellationToken]::None).Wait(2000) | Out-Null } } catch {}
     try { $Conn.Socket.Dispose() } catch {}
     $Conn.Socket = $null
     $Conn.Pending = $null
@@ -546,6 +551,79 @@ function Check-Heartbeat($Conn) {
     }
 }
 
+# MARK: Self-update (0.5.0)
+
+# Keeps the helper itself up to date. The relay publishes helper/windows/update.json (version,
+# file, SHA-256) with update.sig, an ECDSA P-256 signature made with a key that never leaves
+# Manny's Mac. The helper only installs an update whose signature checks out against the public
+# key below and whose download matches the signed SHA-256, so a compromised relay can't push
+# anything. Checked a few minutes after start, every 6 hours, and when the relay says a newer
+# helper is out. After installing, it starts the new helper and exits.
+$UpdatePublicKey = 'QT+IlWzMONIpKQxr6Unxdwng+gdjJDQywLwbO3euK1EEzLhwxrYdPeIiQUJ/5vFrSMmXpdXewxpbf9AYgq9tCA=='
+$script:LastUpdateCheck = [DateTime]::MinValue
+
+function Test-OlderVersion([string]$Have, [string]$Want) {
+    $a = @($Have.Split('.') | ForEach-Object { [int]$_ }); $b = @($Want.Split('.') | ForEach-Object { [int]$_ })
+    for ($i = 0; $i -lt [Math]::Max($a.Count, $b.Count); $i++) {
+        $x = if ($i -lt $a.Count) { $a[$i] } else { 0 }; $y = if ($i -lt $b.Count) { $b[$i] } else { 0 }
+        if ($x -ne $y) { return ($x -lt $y) }
+    }
+    return $false
+}
+
+function Test-UpdateSignature([byte[]]$Data, [string]$Signature) {
+    $raw = [Convert]::FromBase64String($UpdatePublicKey)
+    $point = New-Object System.Security.Cryptography.ECPoint
+    $point.X = [byte[]]$raw[0..31]
+    $point.Y = [byte[]]$raw[32..63]
+    $params = New-Object System.Security.Cryptography.ECParameters
+    $params.Curve = [System.Security.Cryptography.ECCurve+NamedCurves]::nistP256
+    $params.Q = $point
+    $ecdsa = [System.Security.Cryptography.ECDsa]::Create($params)
+    try {
+        return $ecdsa.VerifyData($Data, [Convert]::FromBase64String($Signature.Trim()), [System.Security.Cryptography.HashAlgorithmName]::SHA256)
+    } finally { $ecdsa.Dispose() }
+}
+
+function Get-RelayBytes([string]$Url) {
+    $client = New-Object System.Net.WebClient
+    $client.Headers['User-Agent'] = "CodeMi Helper/$HelperVersion (windows)"
+    $client.Headers['Cache-Control'] = 'no-cache'
+    try { return $client.DownloadData($Url) } finally { $client.Dispose() }
+}
+
+# Returns $true when a newer helper was installed and started (the caller then exits).
+function Update-Helper([string]$Relay, [int]$MinMinutes = 10) {
+    if (((Get-Date) - $script:LastUpdateCheck).TotalMinutes -lt $MinMinutes) { return $false }
+    $script:LastUpdateCheck = Get-Date
+    try {
+        $base = $Relay.TrimEnd('/') + '/helper/windows'
+        $manifestBytes = Get-RelayBytes "$base/update.json"
+        $signature = [Text.Encoding]::UTF8.GetString((Get-RelayBytes "$base/update.sig"))
+        if (-not (Test-UpdateSignature $manifestBytes $signature)) { Write-Log 'Helper update: update.json signature does not check out'; return $false }
+        $manifest = [Text.Encoding]::UTF8.GetString($manifestBytes) | ConvertFrom-Json
+        if (-not (Test-OlderVersion $HelperVersion ([string]$manifest.version))) { return $false }
+        if ($manifest.file -ne 'helper.ps1') { Write-Log 'Helper update: unexpected file'; return $false }
+        $script = Get-RelayBytes "$base/helper.ps1"
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $digest = (($sha.ComputeHash($script) | ForEach-Object { $_.ToString('x2') }) -join '')
+        $sha.Dispose()
+        if ($digest -ne ([string]$manifest.sha256).ToLower()) { Write-Log 'Helper update: download does not match the signed SHA-256'; return $false }
+
+        $target = Join-Path $HelperDir 'helper.ps1'
+        $fresh = Join-Path $HelperDir 'helper.ps1.new'
+        [IO.File]::WriteAllBytes($fresh, $script)
+        if (Test-Path $target) { Copy-Item $target (Join-Path $HelperDir 'helper.ps1.previous') -Force }
+        Move-Item $fresh $target -Force
+        Write-Log ("Updated CodeMi Helper {0} -> {1}; restarting" -f $HelperVersion, $manifest.version)
+        Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', "`"$target`"")
+        return $true
+    } catch {
+        Write-Log "Helper update check failed: $($_.Exception.GetBaseException().Message)"
+        return $false
+    }
+}
+
 # MARK: Main
 
 if ($args -contains '--status') {
@@ -556,7 +634,10 @@ if ($args -contains '--status') {
 # One helper at a time: the Run key and the installer could otherwise start two.
 $created = $false
 $mutex = New-Object System.Threading.Mutex($false, 'Local\CodeMiHelper', [ref]$created)
-if (-not $mutex.WaitOne(0)) { exit 0 }
+# A helper that just updated itself starts its successor right before exiting, so wait a moment.
+$owned = $false
+try { $owned = $mutex.WaitOne(60000) } catch [System.Threading.AbandonedMutexException] { $owned = $true }
+if (-not $owned) { exit 0 }
 
 try { $config = Get-Content -Raw -Path $ConfigPath | ConvertFrom-Json } catch { Write-Log "Missing or unreadable config at $ConfigPath"; exit 78 }
 # Every pairing, newest first, without repeats (0.2 configs have only "secret").
@@ -569,9 +650,22 @@ Write-Log ("CodeMi Helper {0} starting with {1} pairing(s)" -f $HelperVersion, $
 
 $connections = @($pairings | ForEach-Object { New-Connection $_ })
 $nextCheck = (Get-Date).AddSeconds(20)
+# Self-update: first look 1-3 minutes after start, then every 6 hours (or when the relay asks).
+$nextUpdateCheck = (Get-Date).AddSeconds((Get-Random -Minimum 60 -Maximum 180))
+$script:UpdateRequested = $false
 while ($true) {
     # Nothing here may end the helper: a failure is logged and the loop carries on.
     try {
+        if ((Get-Date) -ge $nextUpdateCheck -or $script:UpdateRequested) {
+            $scheduled = (Get-Date) -ge $nextUpdateCheck
+            $script:UpdateRequested = $false
+            if ($scheduled) { $nextUpdateCheck = (Get-Date).AddHours(6) }
+            if (Update-Helper $config.relay $(if ($scheduled) { 0 } else { 10 })) {
+                foreach ($c in $connections) { if ($c.Socket) { try { $c.Socket.CloseAsync([Net.WebSockets.WebSocketCloseStatus]::NormalClosure, 'updating', [Threading.CancellationToken]::None).Wait(3000) | Out-Null } catch {} } }
+                $mutex.ReleaseMutex()
+                exit 0
+            }
+        }
         foreach ($conn in $connections) {
             if (-not $conn.Removed -and -not $conn.Socket -and (Get-Date) -ge $conn.RetryAt) {
                 try { Open-Connection $conn $config.relay } catch { Close-Connection $conn $_.Exception.GetBaseException().Message }
@@ -625,10 +719,15 @@ while ($true) {
         if ($result.EndOfMessage) {
             $message = $conn.Text.ToString()
             [void]$conn.Text.Clear()
+            $handled = Get-Date
             try { Handle-Message $conn $message } catch { Write-Log "Message failed: $($_.Exception.Message)" }
             # Turning Remote Control on (or installing an update) can take minutes; that time
-            # doesn't count as silence on any connection.
-            foreach ($c in $connections) { $c.LastHeard = Get-Date; $c.NextPing = Get-Date }
+            # doesn't count as silence on any connection. Only after a slow request, though: 0.4.x
+            # did this after every message, the relay's pongs included, so each pong set off the
+            # next ping right away and the helper pinged the relay nonstop (0.5.0 fix).
+            if (((Get-Date) - $handled).TotalSeconds -gt 5) {
+                foreach ($c in $connections) { $c.LastHeard = Get-Date; $c.NextPing = Get-Date }
+            }
         }
         if ($conn.Removed) { continue }
         try { $conn.Pending = Receive-Start $conn.Socket $conn.Buffer } catch { Close-Connection $conn $_.Exception.GetBaseException().Message }

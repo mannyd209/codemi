@@ -16,8 +16,9 @@
 import Foundation
 
 import AppKit
+import CryptoKit
 
-let helperVersion = "0.4.3"
+let helperVersion = "0.5.0"
 let home = FileManager.default.homeDirectoryForCurrentUser
 let kimiHome = home.appendingPathComponent(".kimi-code")
 let configURL = ProcessInfo.processInfo.environment["CODEMI_HELPER_CONFIG"].map { URL(fileURLWithPath: $0) }
@@ -463,7 +464,13 @@ final class RelayClient: NSObject, URLSessionWebSocketDelegate, @unchecked Senda
 
     func handle(_ text: String, on task: URLSessionWebSocketTask) {
         guard let message = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
-              let type = message["type"] as? String, let id = message["id"] as? String else { return }
+              let type = message["type"] as? String else { return }
+        if type == "update" {
+            // The relay says a newer helper is out (0.5.0+): check now (at most every 10 minutes).
+            Task { await Updater.check(relay: relay) }
+            return
+        }
+        guard let id = message["id"] as? String else { return }
         Task {
             switch type {
             case "status":
@@ -618,7 +625,112 @@ final class RelayClient: NSObject, URLSessionWebSocketDelegate, @unchecked Senda
     }
 }
 
+// MARK: - Self-update (0.5.0)
+
+/// Keeps the helper itself up to date. The relay publishes helper/mac/update.json (version, file,
+/// SHA-256) with update.sig, an ECDSA P-256 signature made with a key that never leaves Manny's
+/// Mac. The helper only installs an update whose signature checks out against the public key
+/// below, whose download matches the signed SHA-256, and whose binary is signed with the same
+/// Developer ID. So a compromised relay can't push anything. Checked shortly after start, every
+/// 6 hours, and when the relay says a newer helper is out. After installing it exits with 75 and
+/// launchd starts the new one.
+enum Updater {
+    static let publicKey = "QT+IlWzMONIpKQxr6Unxdwng+gdjJDQywLwbO3euK1EEzLhwxrYdPeIiQUJ/5vFrSMmXpdXewxpbf9AYgq9tCA=="
+    static let requirement = "anchor apple generic and certificate leaf[subject.OU] = \"28SERP79H5\" and identifier \"com.mannydlabs.codemi.helper\""
+    static var lastCheck = Date.distantPast
+    static var busy = false
+
+    struct Manifest: Decodable { let version: String; let file: String; let sha256: String }
+
+    static func isOlder(_ version: String, than other: String) -> Bool {
+        let a = version.split(separator: ".").map { Int($0) ?? 0 }, b = other.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(a.count, b.count) {
+            let x = i < a.count ? a[i] : 0, y = i < b.count ? b[i] : 0
+            if x != y { return x < y }
+        }
+        return false
+    }
+
+    /// Checks for a newer helper unless it checked in the last `minInterval` seconds.
+    static func check(relay: String, minInterval: TimeInterval = 600) async {
+        guard !busy, Date().timeIntervalSince(lastCheck) >= minInterval else { return }
+        busy = true; lastCheck = Date()
+        defer { busy = false }
+        do {
+            if let version = try await install(relay: relay) {
+                log("Updated CodeMi Helper \(helperVersion) -> \(version); restarting")
+                exit(75) // launchd's KeepAlive (SuccessfulExit = false) starts the new helper
+            }
+        } catch {
+            log("Helper update check failed: \(error.localizedDescription)")
+        }
+    }
+
+    struct Failure: LocalizedError { let errorDescription: String?; init(_ m: String) { errorDescription = m } }
+
+    /// Downloads, checks and installs a newer helper. Returns its version, or nil when up to date.
+    static func install(relay: String) async throws -> String? {
+        guard let base = URL(string: relay)?.appendingPathComponent("helper/mac") else { throw Failure("bad relay URL") }
+        let manifestData = try await fetch(base.appendingPathComponent("update.json"))
+        let sigText = String(decoding: try await fetch(base.appendingPathComponent("update.sig")), as: UTF8.self)
+        guard let key = Data(base64Encoded: publicKey), let pub = try? P256.Signing.PublicKey(rawRepresentation: key),
+              let sigData = Data(base64Encoded: sigText.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let signature = try? P256.Signing.ECDSASignature(rawRepresentation: sigData),
+              pub.isValidSignature(signature, for: manifestData) else { throw Failure("update.json signature doesn't check out") }
+        let manifest = try JSONDecoder().decode(Manifest.self, from: manifestData)
+        guard isOlder(helperVersion, than: manifest.version) else { return nil }
+        guard manifest.file.range(of: #"^[A-Za-z0-9._/-]+$"#, options: .regularExpression) != nil, !manifest.file.contains("..") else { throw Failure("bad file name") }
+        let zip = try await fetch(base.appendingPathComponent(manifest.file))
+        let digest = SHA256.hash(data: zip).map { String(format: "%02x", $0) }.joined()
+        guard digest == manifest.sha256.lowercased() else { throw Failure("download doesn't match the signed SHA-256") }
+
+        let fm = FileManager.default
+        let dir = configURL.deletingLastPathComponent()
+        let work = dir.appendingPathComponent("update-\(manifest.version)")
+        try? fm.removeItem(at: work)
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: work) }
+        try zip.write(to: work.appendingPathComponent("helper.zip"))
+        guard run("/usr/bin/ditto", ["-x", "-k", work.appendingPathComponent("helper.zip").path, work.appendingPathComponent("unzipped").path]) else { throw Failure("couldn't unzip") }
+        let fresh = work.appendingPathComponent("unzipped/codemi-helper")
+        guard run("/usr/bin/codesign", ["--verify", "--strict", "-R=" + requirement, fresh.path]) else { throw Failure("new helper isn't signed by MannyD Labs") }
+        guard run(fresh.path, ["--version"]) else { throw Failure("new helper doesn't run") }
+
+        let target = dir.appendingPathComponent("codemi-helper")
+        let previous = dir.appendingPathComponent("codemi-helper.previous")
+        try? fm.removeItem(at: previous)
+        if fm.fileExists(atPath: target.path) { try fm.copyItem(at: target, to: previous) }
+        _ = try fm.replaceItemAt(target, withItemAt: fresh)
+        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: target.path)
+        return manifest.version
+    }
+
+    static func fetch(_ url: URL) async throws -> Data {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
+        request.setValue("CodeMi Helper/\(helperVersion) (mac)", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Failure("\(url.lastPathComponent): HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)") }
+        return data
+    }
+
+    static func run(_ tool: String, _ args: [String]) -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: tool)
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return false }
+        p.waitUntilExit()
+        return p.terminationStatus == 0
+    }
+}
+
 // MARK: - Main
+
+if CommandLine.arguments.contains("--version") {
+    print(helperVersion)
+    exit(0)
+}
 
 if CommandLine.arguments.contains("--status") {
     let done = DispatchSemaphore(value: 0)
@@ -648,4 +760,9 @@ for client in clients {
 }
 Watcher.onUpdateReady = { version in clients.map { $0.alert("kimiUpdate", version: version) }.contains(true) }
 Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in Task { await Watcher.tick() } }
+// Self-update: first look 1-3 minutes after start, then every 6 hours.
+DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(Int.random(in: 60...180))) {
+    Task { await Updater.check(relay: config.relay, minInterval: 0) }
+    Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { _ in Task { await Updater.check(relay: config.relay, minInterval: 0) } }
+}
 RunLoop.main.run()
